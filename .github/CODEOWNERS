@@ -1,0 +1,3 @@
+# Require security/platform owner review on all workflow and verification changes
+/.github/workflows/ @nickdchristian
+/scripts/ @nickdchristian
