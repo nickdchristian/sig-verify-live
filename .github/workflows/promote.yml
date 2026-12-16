@@ -1,0 +1,108 @@
+name: Promote Verified Artifacts (Dev to Prod)
+
+on:
+  push:
+    branches:
+      - "main"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dev:
+    runs-on: ubuntu-latest
+    environment: dev
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verify all signed OCI artifacts (Zero Trust)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/verify-all.sh
+
+      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+
+      - name: Log in to GHCR for OpenTofu OCI pull
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io \
+            --username "${{ github.actor }}" --password-stdin
+
+      - name: OpenTofu Init, Plan, and Auto-Apply in Dev
+        working-directory: infra
+        run: |
+          tofu init -input=false
+          tofu plan -input=false -var-file=env/dev.tfvars -out=dev.tfplan
+          tofu apply -input=false dev.tfplan
+
+  prod_plan:
+    needs: dev
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Re-verify all signed OCI artifacts before Prod Plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/verify-all.sh
+
+      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+
+      - name: Log in to GHCR for OpenTofu OCI pull
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io \
+            --username "${{ github.actor }}" --password-stdin
+
+      - name: Generate Prod Plan (plan -out=prod.tfplan)
+        working-directory: infra
+        run: |
+          tofu init -input=false
+          tofu plan -input=false -var-file=env/prod.tfvars -out=prod.tfplan
+
+      - name: Upload saved Prod Plan
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: prod-tfplan
+          path: infra/prod.tfplan
+          retention-days: 1
+
+  prod_apply:
+    needs: prod_plan
+    runs-on: ubuntu-latest
+    # Protected environment: pauses for human approval before applying to Prod
+    environment: prod
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Re-verify all signed OCI artifacts after Human Approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/verify-all.sh
+
+      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+
+      - name: Log in to GHCR for OpenTofu OCI pull
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io \
+            --username "${{ github.actor }}" --password-stdin
+
+      - name: Download approved Prod Plan
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: prod-tfplan
+          path: infra
+
+      - name: Apply verified Prod Plan
+        working-directory: infra
+        run: |
+          tofu init -input=false
+          tofu apply -input=false prod.tfplan
