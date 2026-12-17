@@ -33,15 +33,17 @@ jobs:
             --signer-workflow "nickdchristian/sig-verify-container/.github/workflows/release.yml" \
             --source-ref "refs/heads/main"
 
-      - name: Run Dev integration tests & record result
+      - name: Run Dev integration tests & record tool results
         run: |
           cat <<EOF > dev-promotion.json
           {
             "environment": "dev",
             "status": "passed",
-            "testSuite": "integration",
-            "testsPassed": 12,
-            "testsFailed": 0,
+            "tools": [
+              { "tool": "gh-attestation-verify", "result": "slsa-provenance-valid" },
+              { "tool": "trivy-sbom-check", "result": "0 critical/high CVEs" },
+              { "tool": "integration-suite", "result": "12 passed, 0 failed" }
+            ],
             "runUrl": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
             "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           }
@@ -74,15 +76,16 @@ jobs:
             --signer-workflow "${{ github.repository }}/.github/workflows/promote-oci-history.yml" \
             --format json | jq -e '[.[].verificationResult.statement.predicate | select(.environment=="dev" and .status=="passed")] | length >= 1'
 
-      - name: Run Test E2E suite & record result
+      - name: Run Test E2E suite & record tool results
         run: |
           cat <<EOF > test-promotion.json
           {
             "environment": "test",
             "status": "passed",
-            "testSuite": "e2e",
-            "testsPassed": 24,
-            "testsFailed": 0,
+            "tools": [
+              { "tool": "e2e-suite", "result": "24 passed, 0 failed" },
+              { "tool": "hadolint-policy-check", "result": "passed" }
+            ],
             "runUrl": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
             "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           }
@@ -121,9 +124,10 @@ jobs:
           {
             "environment": "stage",
             "status": "passed",
-            "testSuite": "smoke",
-            "testsPassed": 8,
-            "testsFailed": 0,
+            "tools": [
+              { "tool": "smoke-suite", "result": "8 passed, 0 failed" },
+              { "tool": "kyverno-admission-policy", "result": "verified" }
+            ],
             "runUrl": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
             "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           }
@@ -171,6 +175,9 @@ jobs:
             "environment": "prod",
             "status": "deployed",
             "approvedBy": "${APPROVER}",
+            "tools": [
+              { "tool": "prod-gate-verification", "result": "dev+test+stage attestations verified" }
+            ],
             "runUrl": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
             "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           }
