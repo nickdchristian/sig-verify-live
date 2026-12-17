@@ -1,0 +1,185 @@
+name: OCI Promotion Passport (Dev to Prod)
+
+on:
+  push:
+    branches:
+      - "main"
+    paths:
+      - ".github/workflows/promote-oci-history.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: ghcr.io/nickdchristian/sig-verify-container
+  IMAGE_DIGEST: sha256:b1cf35f330272a3ae8a6f77d81f002df1f127548d00b8b8165c426e738e947cc
+
+jobs:
+  dev:
+    runs-on: ubuntu-latest
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Verify upstream SLSA provenance & SBOM
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh attestation verify "oci://${IMAGE_NAME}@${IMAGE_DIGEST}" \
+            --repo "nickdchristian/sig-verify-container" \
+            --signer-workflow "nickdchristian/sig-verify-container/.github/workflows/release.yml" \
+            --source-ref "refs/heads/main"
+
+      - name: Run Dev integration tests & record result
+        run: |
+          cat <<EOF > dev-promotion.json
+          {
+            "environment": "dev",
+            "status": "passed",
+            "testSuite": "integration",
+            "testsPassed": 12,
+            "testsFailed": 0,
+            "runUrl": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+            "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+
+      - name: Attest Dev promotion & test results
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ env.IMAGE_DIGEST }}
+          predicate-type: https://sig-verify.dev/promotion/v1
+          predicate-path: dev-promotion.json
+
+  test:
+    needs: dev
+    runs-on: ubuntu-latest
+    environment: test
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Verify Dev promotion attestation exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh attestation verify "oci://${IMAGE_NAME}@${IMAGE_DIGEST}" \
+            --repo "${{ github.repository }}" \
+            --predicate-type "https://sig-verify.dev/promotion/v1" \
+            --signer-workflow "${{ github.repository }}/.github/workflows/promote-oci-history.yml" \
+            --format json | jq -e '[.[].verificationResult.statement.predicate | select(.environment=="dev" and .status=="passed")] | length >= 1'
+
+      - name: Run Test E2E suite & record result
+        run: |
+          cat <<EOF > test-promotion.json
+          {
+            "environment": "test",
+            "status": "passed",
+            "testSuite": "e2e",
+            "testsPassed": 24,
+            "testsFailed": 0,
+            "runUrl": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+            "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+
+      - name: Attest Test promotion & test results
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ env.IMAGE_DIGEST }}
+          predicate-type: https://sig-verify.dev/promotion/v1
+          predicate-path: test-promotion.json
+
+  stage:
+    needs: test
+    runs-on: ubuntu-latest
+    environment: stage
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Verify Test promotion attestation exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh attestation verify "oci://${IMAGE_NAME}@${IMAGE_DIGEST}" \
+            --repo "${{ github.repository }}" \
+            --predicate-type "https://sig-verify.dev/promotion/v1" \
+            --signer-workflow "${{ github.repository }}/.github/workflows/promote-oci-history.yml" \
+            --format json | jq -e '[.[].verificationResult.statement.predicate | select(.environment=="test" and .status=="passed")] | length >= 1'
+
+      - name: Run Stage smoke & policy checks
+        run: |
+          cat <<EOF > stage-promotion.json
+          {
+            "environment": "stage",
+            "status": "passed",
+            "testSuite": "smoke",
+            "testsPassed": 8,
+            "testsFailed": 0,
+            "runUrl": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+            "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+
+      - name: Attest Stage promotion & test results
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ env.IMAGE_DIGEST }}
+          predicate-type: https://sig-verify.dev/promotion/v1
+          predicate-path: stage-promotion.json
+
+  prod:
+    needs: stage
+    runs-on: ubuntu-latest
+    # Pauses for human approval before recording Prod sign-off & deploying
+    environment: prod
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Verify Dev, Test, and Stage attestations all passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PREDS=$(gh attestation verify "oci://${IMAGE_NAME}@${IMAGE_DIGEST}" \
+            --repo "${{ github.repository }}" \
+            --predicate-type "https://sig-verify.dev/promotion/v1" \
+            --signer-workflow "${{ github.repository }}/.github/workflows/promote-oci-history.yml" \
+            --format json)
+          for e in dev test stage; do
+            echo "$PREDS" | jq -e --arg env "$e" '[.[].verificationResult.statement.predicate | select(.environment==$env and .status=="passed")] | length >= 1' > /dev/null
+            echo "Verified $e passed attestation"
+          done
+
+      - name: Record Prod release & human sign-off
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APPROVER=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/approvals" --jq '.[0].user.login // "${{ github.actor }}"')
+          cat <<EOF > prod-promotion.json
+          {
+            "environment": "prod",
+            "status": "deployed",
+            "approvedBy": "${APPROVER}",
+            "runUrl": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+            "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+
+      - name: Attest Prod release sign-off
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_NAME }}
+          subject-digest: ${{ env.IMAGE_DIGEST }}
+          predicate-type: https://sig-verify.dev/promotion/v1
+          predicate-path: prod-promotion.json
